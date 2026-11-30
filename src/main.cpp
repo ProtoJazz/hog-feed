@@ -25,7 +25,8 @@
 #define TOPIC_BRIGHTNESS   "marquee/brightness" // retained: {"brightness": 0-255}
 #define TOPIC_SCROLL       "marquee/scroll"     // retained: {"speed": 10-200} px/s
 #define MQTT_BUFFER        4096                 // a full pool is ~3.9KB max (server enforces)
-#define FW_VERSION         "0.4.0"
+#define TOPIC_BOTTOM       "marquee/bottom"     // retained: what the bottom zone shows (see onMqtt)
+#define FW_VERSION         "0.5.0"
 // Last will: the broker publishes this (retained) if we drop without saying goodbye.
 static const char* STATUS_OFFLINE = "{\"online\":false}";
 #define DEFAULT_TAKEOVER_S 30                 // fallback when a msg omits "duration"
@@ -62,6 +63,18 @@ uint8_t brightness = 90;    // cap it -- full is blinding on a wall
 // 50 px/s at 20ms frames is exactly the old 1px/frame.
 uint16_t scrollSpeed = 50;
 uint32_t scrollAcc   = 0;
+
+// ---------- Bottom zone mode (set over MQTT) ----------
+// SCROLL: the ambient pool ticker (default). STATIC: centred text the server
+// supplies (weather today, plugin output later; `bottomSource` says which).
+// NONE: blank. The sign doesn't know what weather is -- it just draws text.
+enum BottomMode : uint8_t { BOTTOM_SCROLL, BOTTOM_STATIC, BOTTOM_NONE };
+BottomMode bottomMode = BOTTOM_SCROLL;
+char bottomText[48]   = "";     // already converted to panel (CP437) bytes
+char bottomSource[16] = "";
+
+#define BOTTOM_ZONE_TOP 37      // first row below the divider
+#define BOTTOM_ZONE_H   26      // rows 37..62
 uint16_t COL_WHITE, COL_GREEN, COL_RED, COL_BLUE, COL_AMBER, COL_DIM;
 
 WiFiClient   net;
@@ -148,6 +161,7 @@ void displaySetup() {
   dma_display->begin();
   dma_display->setBrightness8(brightness);
   dma_display->setTextWrap(false);    // horizontal ticker: clip off-screen glyphs, don't wrap them
+  dma_display->cp437(true);           // correct glyph indexes above 0x7F (e.g. 0xF8 = degree sign)
   dma_display->clearScreen();
 
   COL_WHITE = dma_display->color565(255, 255, 255);
@@ -241,10 +255,38 @@ void advanceItem() {
 }
 
 // ---------- Base render: clock (top) + scroll (bottom), full redraw ----------
-void renderBase() {
-  dma_display->clearScreen();
+// UTF-8 -> panel bytes for the built-in GFX font: ASCII passes through,
+// "°" becomes CP437 0xF8, anything else non-ASCII becomes '?'.
+void utf8ToPanel(const char* in, char* out, size_t outSize) {
+  size_t o = 0;
+  for (size_t i = 0; in[i] && o + 1 < outSize; ) {
+    uint8_t c = (uint8_t)in[i];
+    if (c < 0x80)                                        { out[o++] = (char)c; i += 1; }
+    else if (c == 0xC2 && (uint8_t)in[i + 1] == 0xB0)    { out[o++] = (char)0xF8; i += 2; }
+    else {
+      out[o++] = '?';
+      i++;
+      while (((uint8_t)in[i] & 0xC0) == 0x80) i++;       // skip continuation bytes
+    }
+  }
+  out[o] = '\0';
+}
 
-  // --- bottom zone: horizontal scroll ---
+// Centred static text in the bottom zone: textSize 2 if it fits, else 1 (clipped).
+void renderBottomStatic() {
+  int len  = (int)strlen(bottomText);
+  int size = (len * CHAR_W2 <= PANEL_RES_X - 2) ? 2 : 1;
+  int w    = len * 6 * size;
+  int h    = 8 * size;
+  int x    = (PANEL_RES_X - w) / 2;
+  if (x < 1) x = 1;
+  dma_display->setTextSize(size);
+  dma_display->setTextColor(COL_AMBER);
+  dma_display->setCursor(x, BOTTOM_ZONE_TOP + (BOTTOM_ZONE_H - h) / 2);
+  dma_display->print(bottomText);
+}
+
+void renderBottomScroll() {
   const char* text = currentText;
   dma_display->setTextSize(2);
   dma_display->setTextColor(COL_AMBER);
@@ -258,6 +300,17 @@ void renderBase() {
   if (scrollX <= -textW) {                          // fully exited the left edge
     advanceItem();
     scrollX = PANEL_RES_X;
+  }
+}
+
+void renderBase() {
+  dma_display->clearScreen();
+
+  // --- bottom zone ---
+  switch (bottomMode) {
+    case BOTTOM_SCROLL: renderBottomScroll(); break;   // only this advances the scroll
+    case BOTTOM_STATIC: renderBottomStatic(); break;
+    case BOTTOM_NONE:   break;
   }
 
   // --- top zone: clock ---
@@ -416,6 +469,36 @@ void onMqtt(char* topic, byte* payload, unsigned int len) {
     return;
   }
 
+  // --- bottom: zone mode, retained ---
+  //   {"mode":"scroll"} | {"mode":"none"} |
+  //   {"mode":"static","text":"-12°C","source":"weather"}
+  // Unknown modes and empty static text are ignored, keeping the current mode.
+  if (strcmp(topic, TOPIC_BOTTOM) == 0) {
+    const char* mode = doc["mode"] | "";
+    if (strcmp(mode, "scroll") == 0) {
+      if (bottomMode != BOTTOM_SCROLL) {
+        advanceItem();                       // fresh item from the right edge
+        scrollX   = PANEL_RES_X;
+        scrollAcc = 0;
+      }
+      bottomMode = BOTTOM_SCROLL;
+    } else if (strcmp(mode, "none") == 0) {
+      bottomMode = BOTTOM_NONE;
+    } else if (strcmp(mode, "static") == 0) {
+      const char* text = doc["text"] | "";
+      if (!*text) return;
+      utf8ToPanel(text, bottomText, sizeof(bottomText));
+      bottomMode = BOTTOM_STATIC;
+    } else {
+      return;
+    }
+    strncpy(bottomSource, doc["source"] | "", sizeof(bottomSource) - 1);
+    bottomSource[sizeof(bottomSource) - 1] = '\0';
+    Serial.printf("[bottom] %s %s\n", mode, bottomSource);
+    statusDirty = true;
+    return;
+  }
+
   // --- scroll: speed in px/s, retained, applies from the next frame ---
   if (strcmp(topic, TOPIC_SCROLL) == 0) {
     if (!doc["speed"].is<int>()) return;
@@ -471,6 +554,9 @@ void publishStatus() {
   doc["tz"]         = tzRule;
   doc["brightness"] = brightness;
   doc["scroll"]     = scrollSpeed;
+  doc["bottom"]     = bottomMode == BOTTOM_SCROLL ? "scroll"
+                    : bottomMode == BOTTOM_STATIC ? "static" : "none";
+  if (*bottomSource) doc["bottom_src"] = bottomSource;
   doc["list"]       = activeList;
   doc["item"]       = currentText;
   doc["pool_v"]     = poolVer;
@@ -513,8 +599,9 @@ void mqttEnsure() {
     mqtt.subscribe(TOPIC_POOL);       // same: server-owned ambient pool
     mqtt.subscribe(TOPIC_BRIGHTNESS); // same: panel brightness
     mqtt.subscribe(TOPIC_SCROLL);     // same: scroll speed
+    mqtt.subscribe(TOPIC_BOTTOM);     // same: bottom zone mode
     statusDirty = true;               // overwrite the retained "offline" right away
-    Serial.println("[mqtt] connected + subscribed interrupt/list/tz/pool/brightness/scroll");
+    Serial.println("[mqtt] connected + subscribed interrupt/list/tz/pool/brightness/scroll/bottom");
   } else {
     Serial.printf("[mqtt] connect failed rc=%d\n", mqtt.state());
   }
